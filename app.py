@@ -11,7 +11,7 @@ from langgraph.types import Command
 from graph import compiled_graph
 from data import build_all_listings
 from regions import SEOUL_DISTRICTS
-from models import INVESTMENT_RETURN_RATE_BY_PRODUCT
+from real_data import load_persona_finance_infos
 
 st.set_page_config(page_title="청년 주거 금융 도우미", page_icon="🏠", layout="centered")
 
@@ -146,6 +146,12 @@ if "result" not in st.session_state:
     st.session_state.result = None
 
 
+@st.cache_data
+def _load_personas():
+    """customer_persona.csv 100명 로드 (마이데이터 불러오기 데모용, 캐싱해서 매 rerun마다 다시 읽지 않음)."""
+    return load_persona_finance_infos()
+
+
 def reset_session():
     st.session_state.thread_id = None
     st.session_state.result = None
@@ -226,68 +232,53 @@ with st.sidebar:
 # STEP 0: 세션 시작 전 - 재정 정보 입력
 # ---------------------------------------------------------------------------
 
+def _start_with_finance_info(finance_info: dict):
+    thread_id = str(uuid.uuid4())
+    st.session_state.thread_id = thread_id
+    initial_state = {
+        "all_listings": st.session_state.all_listings,
+        "retry_count": 0,
+        "finance_info": finance_info,
+    }
+    result = compiled_graph.invoke(initial_state, get_config())
+    st.session_state.result = result
+    st.rerun()
+
+
+def render_mydata_lookup():
+    """마이데이터 연동을 가정한 데모: 고객ID로 재정 정보를 불러와 그대로 시작한다.
+    실제로는 CSV 목업(customer_persona.csv)이며, 화면에도 이 사실을 그대로 밝힌다."""
+    personas = _load_personas()
+    persona_map = {p["customer_id"]: p["finance_info"] for p in personas}
+
+    customer_id = st.selectbox("고객ID 선택", [""] + list(persona_map.keys()))
+    if not customer_id:
+        st.caption("고객ID를 선택하면 재정 정보를 불러옵니다.")
+        return
+
+    fi = persona_map[customer_id]
+    with st.container(border=True):
+        st.markdown(f"**{customer_id}** 님의 재정 정보")
+        c1, c2 = st.columns(2)
+        c1.metric("나이", f"{fi['age']}세")
+        c2.metric("신용등급", fi["credit_score_band"])
+        c1.metric("월 소득", f"{fi['monthly_income']:,}만원")
+        c2.metric("월 지출", f"{fi['monthly_expense']:,}만원")
+        c1.metric("유동 자산", f"{fi['liquid_assets']:,}만원")
+        c2.metric("투자 성향", fi.get("investment_product_type") or "없음")
+        st.caption(
+            "⚠️ 데모용 마이데이터 목업(customer_persona.csv)입니다. 실 서비스에서는 이 화면이 "
+            "CB사 신용정보·은행 계좌·자산 API 실측값으로 채워집니다."
+        )
+
+    if st.button("이 정보로 시작하기 →", type="primary", use_container_width=True):
+        _start_with_finance_info(fi)
+
+
 def render_start_screen():
     st.title("🏠 청년 주거 금융 도우미")
-    st.write("연령·소득·자산 정보를 바탕으로 적정 예산을 계산하고, 조건에 맞는 매물과 청년 대출 상품을 추천합니다.")
-
-    col1, col2 = st.columns(2)
-    with col1:
-        # 나이: 본인인증/실명확인 단계에서 확보 (MyData 대상 아님, 수기 입력 유지)
-        age = st.number_input("나이", min_value=19, max_value=100, value=27)
-        # TODO(MyData 연동): 마이데이터 소득 정보 API 연동 시 자동 채움 예정. 지금은 수기 입력.
-        monthly_income = st.number_input("월 소득 (만원)", min_value=0, value=250, step=10)
-    with col2:
-        # TODO(MyData 연동): 마이데이터 지출(카드/계좌) 정보 API 연동 시 자동 채움 예정.
-        monthly_expense = st.number_input("월 지출 (만원)", min_value=0, value=120, step=10)
-        # TODO(MyData 연동): 마이데이터 계좌/예적금 잔액 API 연동 시 자동 채움 예정.
-        liquid_assets = st.number_input("유동 자산 (만원)", min_value=0, value=1500, step=100)
-    # TODO(MyData 연동): 마이데이터 신용정보(CB사) API 연동 시 자동 채움 예정.
-    credit_band = st.selectbox("신용등급", ["우수", "양호", "보통"])
-
-    st.divider()
-    st.subheader("투자 / 기존 대출 정보 (선택 — 있으면 대출 vs 투자 유지 비교 리포트를 받을 수 있어요)")
-    inv_col1, inv_col2 = st.columns(2)
-    with inv_col1:
-        # NOTE(MyData 연동): 지금은 상품 "카테고리"만 고르면 카테고리 평균 기대수익률을 기본값으로 쓰는
-        # 임시 로직이다. 실 서비스에서 마이데이터 포트폴리오 연동이 붙으면 이 선택 UI 대신
-        # 사용자가 실제 보유한 상품별 실측 수익률로 자동 대체되어야 한다.
-        product_options = ["없음"] + list(INVESTMENT_RETURN_RATE_BY_PRODUCT.keys())
-        investment_product_type = st.selectbox("적립식 투자 상품 종류", product_options)
-        monthly_recurring_investment = st.number_input(
-            "매달 적립식 투자액 (만원)", min_value=0, value=0, step=5,
-            disabled=investment_product_type == "없음",
-        )
-    with inv_col2:
-        default_rate = INVESTMENT_RETURN_RATE_BY_PRODUCT.get(investment_product_type)
-        investment_expected_return_rate = st.number_input(
-            "기대수익률 (연 %, 상품 선택 시 자동 입력 · 직접 수정 가능)",
-            min_value=0.0, value=default_rate if default_rate is not None else 0.0, step=0.5,
-            disabled=investment_product_type == "없음",
-        )
-        # TODO(MyData 연동): 마이데이터 대출 정보 API 연동 시 자동 채움 예정.
-        existing_debt_monthly_payment = st.number_input("기존 대출 월 상환액 (만원)", min_value=0, value=0, step=5)
-
-    has_investment = investment_product_type != "없음"
-    finance_info = {
-        "age": age, "monthly_income": monthly_income, "monthly_expense": monthly_expense,
-        "liquid_assets": liquid_assets, "credit_score_band": credit_band,
-        "monthly_recurring_investment": monthly_recurring_investment if has_investment else 0,
-        "investment_product_type": investment_product_type if has_investment else None,
-        "investment_expected_return_rate": investment_expected_return_rate if has_investment else None,
-        "existing_debt_monthly_payment": existing_debt_monthly_payment,
-    }
-
-    if st.button("시작하기 →", type="primary", use_container_width=True):
-        thread_id = str(uuid.uuid4())
-        st.session_state.thread_id = thread_id
-        initial_state = {
-            "all_listings": st.session_state.all_listings,
-            "retry_count": 0,
-            "finance_info": finance_info,
-        }
-        result = compiled_graph.invoke(initial_state, get_config())
-        st.session_state.result = result
-        st.rerun()
+    st.write("마이데이터로 불러온 재정 정보를 바탕으로 적정 예산을 계산하고, 조건에 맞는 매물과 청년 대출 상품을 추천합니다.")
+    render_mydata_lookup()
 
 
 # ---------------------------------------------------------------------------
