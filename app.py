@@ -9,7 +9,7 @@ import streamlit as st
 from langgraph.types import Command
 
 from graph import compiled_graph
-from data import build_dummy_listings
+from data import build_all_listings
 from regions import SEOUL_DISTRICTS
 from models import INVESTMENT_RETURN_RATE_BY_PRODUCT
 
@@ -139,7 +139,7 @@ STEP_ORDER = [None, "confirm_budget_and_lease_pref", "collect_preference_slots",
 # ---------------------------------------------------------------------------
 
 if "all_listings" not in st.session_state:
-    st.session_state.all_listings = build_dummy_listings()
+    st.session_state.all_listings = build_all_listings()
 if "thread_id" not in st.session_state:
     st.session_state.thread_id = None
 if "result" not in st.session_state:
@@ -172,7 +172,9 @@ def resume_search_with_preference(new_preference: dict):
     """
     config = get_config()
     compiled_graph.update_state(
-        config, {"preference": new_preference, "retry_count": 0}, as_node="collect_preference_node"
+        config,
+        {"preference": new_preference, "retry_count": 0, "preference_before_expand": None},
+        as_node="collect_preference_node",
     )
     result = compiled_graph.invoke(None, config)
     st.session_state.result = result
@@ -383,7 +385,7 @@ def render_loan_product_block(sim: dict, header: str):
         if sim["decision"] == "unavailable":
             st.warning(f"대출 상품 매칭 불가: {sim['reason']}")
             return
-        st.write(f"**추천 사유**: {sim['reason']}")
+        st.write(f"**선정 기준**: {sim['reason']}")
         if sim["decision"] == "bojeungbu":
             st.write(f"- 상품: 청년전용 보증부월세대출")
             st.write(f"- 보증금 대출액: {product['deposit_loan_amount']:,}만원")
@@ -419,6 +421,11 @@ def render_report(report: dict):
     unavailable_regions = report.get("unavailable_regions") or []
     if unavailable_regions:
         st.info(f"📍 다음 희망 지역은 매물 준비 중입니다: {', '.join(unavailable_regions)}")
+
+    auto_relaxed = report.get("auto_relaxed_fields") or []
+    if auto_relaxed:
+        changes_text = ", ".join(f"{c['label']} {c['before']:,}→{c['after']:,}" for c in auto_relaxed)
+        st.info(f"🔄 매물이 없어 다음 조건이 자동으로 완화되었습니다: {changes_text}")
 
     if report["status"] == "no_match":
         st.warning(report["message"])
@@ -487,14 +494,25 @@ def render_report(report: dict):
 
         st.divider()
 
+        has_loan_info = bool(
+            report.get("wolse_loan_simulation")
+            or report.get("kb_loan_simulation")
+            or report.get("wolse_upsell_simulation")
+        )
+        if has_loan_info:
+            st.caption(
+                "ℹ️ 아래는 대출 상품 정보 제공이며, 특정 상품 가입을 권유하는 내용이 아닙니다. "
+                "대출 한도 내라는 것이 상환 가능함을 의미하지 않으니, 상환 계획은 신중히 검토해주세요."
+            )
+
         if report.get("wolse_loan_simulation"):
-            render_loan_product_block(report["wolse_loan_simulation"], "🎁 월세대출 보너스 (예산 내 매물)")
+            render_loan_product_block(report["wolse_loan_simulation"], "📋 월세대출 안내 (예산 내 매물)")
 
         if report.get("kb_loan_simulation"):
-            render_loan_product_block(report["kb_loan_simulation"], "⬆️ 보증금 업셀 + 전세자금대출")
+            render_loan_product_block(report["kb_loan_simulation"], "보증금 초과 매물 + 전세자금대출 안내")
 
         if report.get("wolse_upsell_simulation"):
-            render_loan_product_block(report["wolse_upsell_simulation"], "⬆️ 월세 업셀 + 월세대출")
+            render_loan_product_block(report["wolse_upsell_simulation"], "월세 초과 매물 + 월세대출 안내")
 
         opp = report.get("opportunity_cost_analysis")
         if opp:

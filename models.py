@@ -56,6 +56,7 @@ class ChatAgentState(TypedDict, total=False):
     finance_info: FinanceInfo
     budget_recommendation: dict
     preference: HousingPreference
+    preference_before_expand: Optional[HousingPreference]  # case2_kb_expand_node 최초 완화 직전 스냅샷 (투명성 공개용)
     all_listings: List[Listing]
     candidate_listings: List[Listing]
     matched_listings: List[Listing]

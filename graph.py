@@ -112,6 +112,20 @@ def filter_text_cond_node(state: ChatAgentState) -> dict:
 def route_after_filter(state: ChatAgentState) -> Literal["case1_kb_match_node", "case2_kb_expand_node"]:
     if state.get("matched_listings"):
         return "case1_kb_match_node"
+
+    # 예산 내 매물이 0건이어도, 대출로 커버 가능한 범위(업셀 후보)가 있으면 조건 완화 루프로 보내지 않고
+    # case1로 보내 업셀 시뮬레이션부터 시도한다. "예산 = 딱 끊어지는 점"이 아니라 대출 한도까지는
+    # 연속적으로 이어지는 탐색 범위로 다루기 위함 (case1_kb_match_node가 이미 all_listings 전체에서
+    # 업셀 후보를 찾으므로, 그 결과를 여기서도 재사용해 라우팅 판단에만 쓴다).
+    preference = state.get("preference", {})
+    all_listings = state.get("all_listings", [])
+    has_upsell_candidate = (
+        find_deposit_upsell_candidate(all_listings, preference) is not None
+        or find_wolse_upsell_candidate(all_listings, preference) is not None
+    )
+    if has_upsell_candidate:
+        return "case1_kb_match_node"
+
     return "case2_kb_expand_node"
 
 
@@ -164,7 +178,12 @@ def case2_kb_expand_node(state: ChatAgentState) -> dict:
 
     new_preference = expand_preference(preference, finance_info)
 
-    return {"preference": new_preference, "retry_count": retry_count + 1}
+    update = {"preference": new_preference, "retry_count": retry_count + 1}
+    # 이 검색 사이클에서 처음 자동완화가 일어나는 순간의 "완화 전" 값만 남긴다 (2회차 완화가 다시
+    # 덮어쓰지 않도록). generate_report_node가 이 값과 최종 preference를 비교해 리포트에 노출한다.
+    if not state.get("preference_before_expand"):
+        update["preference_before_expand"] = dict(preference)
+    return update
 
 
 def route_after_expand(state: ChatAgentState) -> Literal["search_housing_node", "case2b_fallback_node"]:
@@ -183,6 +202,25 @@ def case2b_fallback_node(state: ChatAgentState) -> dict:
     return {}
 
 
+_AUTO_RELAX_FIELD_LABELS = {
+    "deposit": "보증금 상한",
+    "max_admin_fee": "관리비 상한",
+}
+
+
+def _build_auto_relaxation_disclosure(before: dict | None, after: dict) -> list[dict]:
+    """case2_kb_expand_node가 자동으로 건드린 필드만 골라 (완화 전 -> 완화 후) 값을 정리한다.
+    사용자가 직접 입력한 적 없는 값을 자동으로 바꿔놓고 조용히 매칭 처리하지 않기 위한 투명성 장치."""
+    if not before:
+        return []
+    changes = []
+    for field, label in _AUTO_RELAX_FIELD_LABELS.items():
+        before_val, after_val = before.get(field), after.get(field)
+        if before_val != after_val:
+            changes.append({"field": field, "label": label, "before": before_val, "after": after_val})
+    return changes
+
+
 # ---------------------------------------------------------------------------
 # ⑦ generate_report_node
 # ---------------------------------------------------------------------------
@@ -199,6 +237,9 @@ def generate_report_node(state: ChatAgentState) -> dict:
     available_regions = get_available_regions(all_listings)
     unavailable_regions = [r for r in preference.get("region", []) if r not in available_regions]
 
+    # case2_kb_expand_node가 자동으로 조건을 완화한 적이 있다면, 사용자에게 그 사실을 투명하게 공개
+    auto_relaxed_fields = _build_auto_relaxation_disclosure(state.get("preference_before_expand"), preference)
+
     no_match = not matched and not kb_loan_simulation and not wolse_upsell_simulation
 
     if no_match:
@@ -210,6 +251,7 @@ def generate_report_node(state: ChatAgentState) -> dict:
             "retry_count": state.get("retry_count", 0),
             "unavailable_regions": unavailable_regions,
             "relaxation_suggestions": suggest_relaxation(preference, all_listings),
+            "auto_relaxed_fields": auto_relaxed_fields,
         }
     else:
         # 대출 vs 기존 투자 유지 기회비용 비교 (전세자금대출은 대출원금 기준, 보증부월세대출은 월 적립액 기준)
@@ -229,6 +271,7 @@ def generate_report_node(state: ChatAgentState) -> dict:
             "retry_count": state.get("retry_count", 0),
             "unavailable_regions": unavailable_regions,
             "opportunity_cost_analysis": opportunity_cost_analysis,
+            "auto_relaxed_fields": auto_relaxed_fields,
         }
 
     return {"final_report": report}

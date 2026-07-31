@@ -1,9 +1,10 @@
 """
-더미 매물 데이터(Listing DB).
-실제 data.go.kr / LH / SH 연동 전까지 사용하는 시드 데이터.
+매물 데이터(Listing DB).
+실제 data.go.kr / LH / SH 연동 전까지 사용하는 시드 데이터 + 종로구 실거래가 샘플.
 (TEST_PERSONAS는 test_personas.py로 분리됨 - 실 서비스 UI에서는 사용하지 않음)
 """
 from models import Listing
+from real_data import load_jongno_listings
 
 
 def build_dummy_listings() -> list[Listing]:
@@ -59,3 +60,8 @@ def build_dummy_listings() -> list[Listing]:
         ))
 
     return listings
+
+
+def build_all_listings() -> list[Listing]:
+    """더미 매물(성북/관악/마포, 가상) + 종로구 실거래가 샘플(실제 국토부 데이터)을 합친 전체 매물 DB."""
+    return build_dummy_listings() + load_jongno_listings()
