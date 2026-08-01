@@ -464,6 +464,41 @@ disclaimers`가 포함되며, 디스클레이머(세전 기준, 수수료/세금
 - 관리비(`admin_fee`) 정보가 실거래가 데이터에 없어 전 건 `0`으로 채웠다 — `max_admin_fee` 필터를 항상
   통과한다는 의미이므로, 실제로는 관리비를 이유로 걸러져야 할 매물이 걸러지지 않을 수 있다 (10절).
 
+### 7.1a MVP 아키텍처 vs 실제 서비스 아키텍처 (KB 부동산 API 연동 후)
+
+**지금(MVP)은 매물 데이터가 파이썬 리스트다.** ④ `search_housing_node`가 "SQL형 Hard Filter"라고 부르는
+것도 실제 DB 쿼리가 아니라 이 리스트를 파이썬으로 순회하며 조건을 비교하는 것이다.
+
+```mermaid
+flowchart LR
+    subgraph DATA["매물 데이터 — 파이썬 in-memory 리스트"]
+        D1["더미 30건<br/>성북/관악/마포"]
+        D2["종로구 실거래가 샘플 60건<br/>data.go.kr 공공데이터"]
+    end
+    D1 --> ALL[all_listings]
+    D2 --> ALL
+    ALL --> SQL["④ search_housing_node<br/>파이썬 순회로 조건 비교<br/>(지역·평수·보증금·월세·관리비)"]
+    SQL --> EMB["⑤ filter_text_cond_node<br/>로컬 sentence-transformers<br/>임베딩 재정렬 (자유 텍스트만)"]
+    EMB --> RESULT[matched_listings]
+```
+
+**실제 서비스는 이 데이터 소스를 KB 부동산 제휴 API로 교체하는 것**이 목표다(11절 로드맵). 이때 그래프
+구조나 임베딩 재정렬 로직은 바꿀 필요가 없다 — 정형 조건은 파이썬 순회 대신 API 쿼리 파라미터로 넘기고,
+API가 이미 걸러서 반환한 후보군 위에 지금과 동일한 임베딩 재정렬만 적용하면 된다.
+
+```mermaid
+flowchart LR
+    USER["사용자 조건<br/>(지역/평수/보증금/월세 + 자유 텍스트)"] --> API["KB 부동산 제휴 API<br/>정형 조건을 쿼리 파라미터로 전달"]
+    API --> CAND["API가 반환한 후보 매물<br/>(수십~수백 건 규모)"]
+    CAND --> EMB2["⑤ filter_text_cond_node<br/>동일한 로컬 임베딩 재정렬<br/>(코드 변경 없음)"]
+    EMB2 --> RESULT2[matched_listings]
+```
+
+즉 바뀌는 건 **④ 단계가 '파이썬 필터링'에서 'API 호출'로 대체되는 것 하나뿐**이고, ⑤ 단계(임베딩 재정렬)와
+그래프 전체 흐름(2.2절)은 그대로 유지된다. 벡터DB도 이 시점에 새로 필요해지지 않는다 — API가 반환하는
+후보군 자체가 이미 구조화된 소규모 집합이라, 로컬 코사인 유사도 재정렬로 충분하다(SQL 필터 + 임베딩 재정렬
+하이브리드 범위를 벗어나지 않는다).
+
 ### 7.2 페르소나 목업 데이터 (`real_data.py`, QA/스모크테스트 전용) — 100명
 
 `load_persona_finance_infos()`가 `data/mock/customer_persona.csv`(팀원 `euna` 브랜치 산출물, 100명 합성
@@ -602,7 +637,9 @@ Streamlit Community Cloud (무료 티어)
 1. **MyData 연동**: `monthly_income/monthly_expense/liquid_assets/credit_score_band/monthly_recurring_investment/
    existing_debt_monthly_payment` 등 TODO 마킹된 필드를 실제 MyData API 연동으로 자동 채움.
 2. **투자 포트폴리오 실측 수익률**: 카테고리 평균 테이블(6.12절)을 MyData 포트폴리오 연동 기반 실측치로 교체.
-3. **실매물 데이터 연동**: LH/SH/data.go.kr API 또는 제휴 매물 DB로 `data.py` 더미 데이터 교체.
+3. **실매물 데이터 연동**: KB 부동산 제휴 API로 `data.py`/`real_data.py`의 더미+실거래가 샘플 데이터 교체.
+   정형 조건(지역/평수/보증금)은 API 쿼리 파라미터로 위임하고, 비정형 취향 임베딩 재정렬(⑤ 단계)은 코드
+   변경 없이 그대로 유지 — 아키텍처는 바뀌지 않고 데이터 소스만 교체된다 (7.1a절 두 구조도 참고).
 4. **자치구 경계 데이터 정밀화**: `regions.py`의 근사 인접 매핑을 실제 행정구역 경계 데이터로 교체 (팀원 작업 진행 중).
 5. **영속 체크포인터 전환**: `MemorySaver` → Redis/Postgres 기반으로 교체해 세션 영속성 확보.
 6. **임베딩 고도화**: 부정어 처리 규칙의 형태소 분석기 기반 정교화, 또는 Voyage AI 등 상용 임베딩으로 업그레이드 검토.
