@@ -12,6 +12,7 @@ from graph import compiled_graph
 from data import build_all_listings
 from regions import SEOUL_DISTRICTS
 from real_data import load_persona_finance_infos
+from calc_engine import calculate_kb_loan_advantage, decide_wolse_loan_priority, compare_loan_vs_opportunity_cost
 
 st.set_page_config(page_title="청년 주거 금융 도우미", page_icon="🏠", layout="centered")
 
@@ -144,6 +145,10 @@ if "thread_id" not in st.session_state:
     st.session_state.thread_id = None
 if "result" not in st.session_state:
     st.session_state.result = None
+if "view" not in st.session_state:
+    st.session_state.view = "list"
+if "detail_target" not in st.session_state:
+    st.session_state.detail_target = None
 
 
 @st.cache_data
@@ -155,6 +160,8 @@ def _load_personas():
 def reset_session():
     st.session_state.thread_id = None
     st.session_state.result = None
+    st.session_state.view = "list"
+    st.session_state.detail_target = None
 
 
 def get_config():
@@ -184,6 +191,8 @@ def resume_search_with_preference(new_preference: dict):
     )
     result = compiled_graph.invoke(None, config)
     st.session_state.result = result
+    st.session_state.view = "list"
+    st.session_state.detail_target = None
     st.rerun()
 
 
@@ -357,20 +366,21 @@ def render_preference_step(interrupt_val: dict):
 # STEP 4: 최종 리포트
 # ---------------------------------------------------------------------------
 
-def render_listing_card(listing: dict):
+def render_listing_card(listing: dict, select_key: str | None = None) -> bool:
+    """매물 카드를 렌더링한다. select_key가 주어지면 카드 안에 '상세 리포트' 버튼도 넣고 클릭 여부를 반환한다."""
+    clicked = False
     with st.container(border=True):
         st.markdown(f"**{listing['id']} · {listing['region']}** &nbsp; `{listing['lease_type']}`")
         rent_str = f" · 월세 {listing['monthly_rent']}만원" if listing["monthly_rent"] else ""
         st.write(f"보증금 {listing['deposit']:,}만원{rent_str} · {listing['size_m2']}㎡ · 관리비 {listing['admin_fee']}만원 · {listing['built_year']}년 준공")
         st.caption(listing.get("description", ""))
+        if select_key:
+            clicked = st.button("📋 이 매물 상세 리포트", key=select_key, use_container_width=True)
+    return clicked
 
 
-def render_loan_product_block(sim: dict, header: str):
-    st.subheader(header)
-    listing = sim.get("listing")
-    if listing:
-        render_listing_card(listing)
-
+def render_loan_sim_details(sim: dict):
+    """대출 시뮬레이션 결과부만 렌더링한다 (매물 카드는 호출부가 이미 그렸다고 가정)."""
     if "product" in sim:  # decide_wolse_loan_priority 결과 (월세대출)
         product = sim["product"]
         if sim["decision"] == "unavailable":
@@ -398,7 +408,150 @@ def render_loan_product_block(sim: dict, header: str):
             st.error("⚠️ DSR 경고: 월 이자 부담이 소득의 40%를 초과합니다. 대출 실행 전 상환 계획을 재검토하세요.")
 
 
+def render_loan_product_block(sim: dict, header: str):
+    st.subheader(header)
+    listing = sim.get("listing")
+    if listing:
+        render_listing_card(listing)
+    render_loan_sim_details(sim)
+
+
+def compute_opportunity_cost_for_sim(sim: dict, finance_info: dict):
+    """개별 대출 시뮬레이션 하나에 대해 기회비용 비교를 계산한다.
+    build_opportunity_cost_analysis()와 같은 원금 선택 규칙(목돈 성격=대출원금, 월단위 흐름=월적립액)을
+    특정 sim 하나에 대해서만 적용한 버전."""
+    if "product" in sim:  # 월세대출 (decide_wolse_loan_priority 결과)
+        if sim.get("decision") != "bojeungbu":
+            return None  # KB 청년 맞춤형 월세자금대출은 실행 금액 미정이라 비교 대상 제외
+        monthly_interest = sim["product"].get("total_monthly_interest_10k")
+        monthly_investment = finance_info.get("monthly_recurring_investment", 0) or 0
+        if monthly_interest is None or monthly_investment <= 0:
+            return None
+        return compare_loan_vs_opportunity_cost(
+            finance_info, monthly_interest, monthly_investment, "매달 적립하는 투자금을 계속 투자했다면"
+        )
+    else:  # 전세자금대출 (calculate_kb_loan_advantage 결과)
+        monthly_interest = sim.get("monthly_interest_10k")
+        loan_amount = sim.get("loan_amount")
+        if monthly_interest is None or not loan_amount:
+            return None
+        return compare_loan_vs_opportunity_cost(
+            finance_info, monthly_interest, loan_amount, "대출 원금을 계속 투자했다면"
+        )
+
+
+def render_opportunity_cost_block(opp: dict):
+    st.divider()
+    st.subheader("⚖️ 대출 실행 vs 투자 유지 비교")
+    oc1, oc2, oc3 = st.columns(3)
+    oc1.metric("대출 월 이자", f"{opp['monthly_loan_interest']:,}만원")
+    oc2.metric("투자 유지 시 기대 월수익", f"{opp['monthly_opportunity_gain']:,}만원")
+    oc3.metric("결론", "대출이 유리" if opp["conclusion"] == "loan_better" else "투자 정리가 유리")
+    st.write(opp["message"])
+    st.caption(
+        f"비교 기준: {opp['opportunity_principal_label']} "
+        f"(원금 {opp['opportunity_principal']:,}만원, 기대수익률 연 {opp['investment_expected_return_rate']}%)"
+    )
+    for note in opp["disclaimers"]:
+        st.caption(f"⚠️ {note}")
+
+
+def render_listing_detail_page(report: dict, finance_info: dict):
+    """매물 1건을 고른 뒤 보는 한 장짜리 상세 리포트 페이지 (목록 화면과 분리된 별도 화면)."""
+    target = st.session_state.detail_target or {}
+    kind = target.get("kind")
+    matched = report.get("matched_listings", [])
+    final_preference = report.get("final_preference", {})
+
+    listing, sim = None, None
+    if kind == "matched":
+        listing = next((l for l in matched if l["id"] == target.get("id")), None)
+        if listing is not None:
+            if final_preference.get("lease_type") == "월세":
+                sim = decide_wolse_loan_priority(finance_info, listing)
+            else:
+                sim = calculate_kb_loan_advantage(listing, final_preference, finance_info)
+    elif kind == "kb_upsell":
+        sim = report.get("kb_loan_simulation")
+        listing = sim.get("listing") if sim else None
+    elif kind == "wolse_upsell":
+        sim = report.get("wolse_upsell_simulation")
+        listing = sim.get("listing") if sim else None
+
+    if st.button("← 목록으로 돌아가기", use_container_width=True):
+        st.session_state.view = "list"
+        st.rerun()
+
+    if listing is None:
+        st.error("매물 정보를 찾을 수 없습니다. 목록으로 돌아가주세요.")
+        return
+
+    st.divider()
+    st.title(f"📋 {listing['id']} 상세 리포트")
+    with st.container(border=True):
+        st.subheader(f"{listing['region']} · {listing['lease_type']}")
+        rent_str = f" · 월세 {listing['monthly_rent']}만원" if listing["monthly_rent"] else ""
+        st.write(f"보증금 {listing['deposit']:,}만원{rent_str} · {listing['size_m2']}㎡ · 관리비 {listing['admin_fee']}만원 · {listing['built_year']}년 준공")
+        st.caption(listing.get("description", ""))
+
+    st.divider()
+    if sim:
+        st.caption(
+            "ℹ️ 아래는 대출 상품 정보 제공이며, 특정 상품 가입을 권유하는 내용이 아닙니다. "
+            "대출 한도 내라는 것이 상환 가능함을 의미하지 않으니, 상환 계획은 신중히 검토해주세요."
+        )
+        render_loan_sim_details(sim)
+        opp = compute_opportunity_cost_for_sim(sim, finance_info)
+        if opp:
+            render_opportunity_cost_block(opp)
+    else:
+        st.info("이 매물에 적용 가능한 대출 상품을 찾지 못했습니다.")
+
+
+def render_adjust_form(final_preference: dict):
+    """매칭/no_match 여부와 무관하게, 리포트에서 조건만 바꿔 바로 재검색할 수 있는 폼."""
+    with st.expander("🔧 직접 조정해서 다시 검색"):
+        with st.form("adjust_form"):
+            current_regions = [r for r in (final_preference.get("region") or []) if r in SEOUL_DISTRICTS]
+            adj_region = st.multiselect("희망 지역", SEOUL_DISTRICTS, default=current_regions)
+            adj_min_size = st.number_input(
+                "최소 평수 (㎡)", min_value=0.0, value=float(final_preference.get("min_size", 0) or 0), step=1.0,
+            )
+            adj_max_admin_fee = st.number_input(
+                "최대 관리비 (만원)", min_value=0, value=int(final_preference.get("max_admin_fee", 0) or 0), step=1,
+            )
+            adj_deposit = st.number_input(
+                "희망 보증금 (만원)", min_value=0, value=int(final_preference.get("deposit", 0) or 0), step=100,
+            )
+            adj_monthly_rent = st.number_input(
+                "희망 월세 (만원, 월세일 때만 사용)", min_value=0,
+                value=int(final_preference.get("monthly_rent", 0) or 0), step=5,
+            )
+            adj_unstructured = st.text_area(
+                "추가 조건", value=final_preference.get("unstructured_conditions", ""),
+            )
+            adj_submitted = st.form_submit_button("이 조건으로 재검색 →", type="primary", use_container_width=True)
+
+        if adj_submitted:
+            new_preference = {
+                **final_preference,
+                "region": adj_region,
+                "min_size": adj_min_size,
+                "max_admin_fee": adj_max_admin_fee,
+                "deposit": adj_deposit,
+                "monthly_rent": adj_monthly_rent,
+                "unstructured_conditions": adj_unstructured,
+            }
+            resume_search_with_preference(new_preference)
+
+
 def render_report(report: dict):
+    finance_info = (st.session_state.result or {}).get("finance_info", {})
+
+    if report["status"] == "matched" and st.session_state.view == "detail":
+        render_listing_detail_page(report, finance_info)
+        return
+
     st.title("⑦ 최종 리포트")
 
     budget = report.get("budget_recommendation") or {}
@@ -437,94 +590,46 @@ def render_report(report: dict):
             st.caption("현재 데이터에서는 개별 조건 완화만으로 매칭 가능한 매물을 찾지 못했습니다. 아래에서 직접 조정해보세요.")
 
         st.divider()
-        with st.expander("🔧 직접 조정해서 다시 검색", expanded=not suggestions):
-            with st.form("adjust_form"):
-                current_regions = [r for r in (final_preference.get("region") or []) if r in SEOUL_DISTRICTS]
-                adj_region = st.multiselect("희망 지역", SEOUL_DISTRICTS, default=current_regions)
-                adj_min_size = st.number_input(
-                    "최소 평수 (㎡)", min_value=0.0, value=float(final_preference.get("min_size", 0) or 0), step=1.0,
-                )
-                adj_max_admin_fee = st.number_input(
-                    "최대 관리비 (만원)", min_value=0, value=int(final_preference.get("max_admin_fee", 0) or 0), step=1,
-                )
-                adj_deposit = st.number_input(
-                    "희망 보증금 (만원)", min_value=0, value=int(final_preference.get("deposit", 0) or 0), step=100,
-                )
-                adj_monthly_rent = st.number_input(
-                    "희망 월세 (만원, 월세일 때만 사용)", min_value=0,
-                    value=int(final_preference.get("monthly_rent", 0) or 0), step=5,
-                )
-                adj_unstructured = st.text_area(
-                    "추가 조건", value=final_preference.get("unstructured_conditions", ""),
-                )
-                adj_submitted = st.form_submit_button("이 조건으로 재검색 →", type="primary", use_container_width=True)
-
-            if adj_submitted:
-                new_preference = {
-                    **final_preference,
-                    "region": adj_region,
-                    "min_size": adj_min_size,
-                    "max_admin_fee": adj_max_admin_fee,
-                    "deposit": adj_deposit,
-                    "monthly_rent": adj_monthly_rent,
-                    "unstructured_conditions": adj_unstructured,
-                }
-                resume_search_with_preference(new_preference)
+        render_adjust_form(final_preference)
 
         st.write("최종(완화 후) 희망 조건")
         st.json(final_preference)
         st.caption(f"재검색 횟수: {report.get('retry_count', 0)}회 (최대 1회 허용)")
     else:
         matched = report.get("matched_listings", [])
+        kb_sim = report.get("kb_loan_simulation")
+        wolse_upsell_sim = report.get("wolse_upsell_simulation")
+
         st.subheader(f"🏘️ 조건에 맞는 매물 ({len(matched)}건)")
         if matched:
+            st.caption("매물을 눌러보면 그 매물만 따로 상세 리포트 페이지로 볼 수 있어요.")
             for listing in matched:
-                render_listing_card(listing)
+                if render_listing_card(listing, select_key=f"select_matched_{listing['id']}"):
+                    st.session_state.detail_target = {"kind": "matched", "id": listing["id"]}
+                    st.session_state.view = "detail"
+                    st.rerun()
         else:
-            st.write("정확히 예산 이내로 매칭된 매물은 없습니다. 아래 업셀/대출 시뮬레이션을 참고하세요.")
+            st.write("정확히 예산 이내로 매칭된 매물은 없습니다. 아래 업셀 매물을 참고하세요.")
 
-        st.divider()
-
-        has_loan_info = bool(
-            report.get("wolse_loan_simulation")
-            or report.get("kb_loan_simulation")
-            or report.get("wolse_upsell_simulation")
-        )
-        if has_loan_info:
-            st.caption(
-                "ℹ️ 아래는 대출 상품 정보 제공이며, 특정 상품 가입을 권유하는 내용이 아닙니다. "
-                "대출 한도 내라는 것이 상환 가능함을 의미하지 않으니, 상환 계획은 신중히 검토해주세요."
-            )
-
-        if report.get("wolse_loan_simulation"):
-            render_loan_product_block(report["wolse_loan_simulation"], "📋 월세대출 안내 (예산 내 매물)")
-
-        if report.get("kb_loan_simulation"):
-            render_loan_product_block(report["kb_loan_simulation"], "보증금 초과 매물 + 전세자금대출 안내")
-
-        if report.get("wolse_upsell_simulation"):
-            render_loan_product_block(report["wolse_upsell_simulation"], "월세 초과 매물 + 월세대출 안내")
-
-        opp = report.get("opportunity_cost_analysis")
-        if opp:
+        if kb_sim or wolse_upsell_sim:
             st.divider()
-            st.subheader("⚖️ 대출 실행 vs 투자 유지 비교")
-            oc1, oc2, oc3 = st.columns(3)
-            oc1.metric("대출 월 이자", f"{opp['monthly_loan_interest']:,}만원")
-            oc2.metric("투자 유지 시 기대 월수익", f"{opp['monthly_opportunity_gain']:,}만원")
-            oc3.metric(
-                "결론",
-                "대출이 유리" if opp["conclusion"] == "loan_better" else "투자 정리가 유리",
-            )
-            st.write(opp["message"])
-            st.caption(
-                f"비교 기준: {opp['opportunity_principal_label']} "
-                f"(원금 {opp['opportunity_principal']:,}만원, 기대수익률 연 {opp['investment_expected_return_rate']}%)"
-            )
-            for note in opp["disclaimers"]:
-                st.caption(f"⚠️ {note}")
+            st.subheader("💰 대출로 예산을 넘겨서 볼 수 있는 매물")
+            st.caption("보증금/월세가 희망 조건을 넘지만, 대출을 받으면 계약 가능한 매물이에요. 눌러보면 상세 리포트를 볼 수 있어요.")
+            if kb_sim and kb_sim.get("listing"):
+                if render_listing_card(kb_sim["listing"], select_key="select_kb_upsell"):
+                    st.session_state.detail_target = {"kind": "kb_upsell"}
+                    st.session_state.view = "detail"
+                    st.rerun()
+            if wolse_upsell_sim and wolse_upsell_sim.get("listing"):
+                if render_listing_card(wolse_upsell_sim["listing"], select_key="select_wolse_upsell"):
+                    st.session_state.detail_target = {"kind": "wolse_upsell"}
+                    st.session_state.view = "detail"
+                    st.rerun()
 
         st.caption(f"재검색 횟수: {report.get('retry_count', 0)}회")
+
+        st.divider()
+        render_adjust_form(report.get("final_preference", {}))
 
     st.divider()
     with st.expander("🔍 최종 State (디버그)"):
