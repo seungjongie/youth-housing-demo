@@ -346,7 +346,9 @@ def _min_shortfall(preference: HousingPreference, all_listings: List[Listing], f
     shortfalls = [
         listing[field] - budget
         for listing in all_listings
-        if _passes_all_except(listing, preference, field) and listing.get(field, 0) > budget
+        if _passes_all_except(listing, preference, field)
+        and listing.get(field, 0) > budget
+        and is_semantic_match(listing, preference)
     ]
     return min(shortfalls) if shortfalls else None
 
@@ -364,7 +366,7 @@ def suggest_relaxation(preference: HousingPreference, all_listings: List[Listing
     if preference.get("max_admin_fee") is not None:
         relaxed = dict(preference)
         relaxed["max_admin_fee"] = None
-        count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed))
+        count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed) and is_semantic_match(l, relaxed))
         if count > 0:
             suggestions.append({
                 "field": "max_admin_fee",
@@ -383,7 +385,7 @@ def suggest_relaxation(preference: HousingPreference, all_listings: List[Listing
         if added:
             relaxed = dict(preference)
             relaxed["region"] = list(expanded)
-            count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed))
+            count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed) and is_semantic_match(l, relaxed))
             if count > 0:
                 suggestions.append({
                     "field": "region",
@@ -398,7 +400,7 @@ def suggest_relaxation(preference: HousingPreference, all_listings: List[Listing
         new_min_size = max(0, preference["min_size"] - 5)
         relaxed = dict(preference)
         relaxed["min_size"] = new_min_size
-        count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed))
+        count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed) and is_semantic_match(l, relaxed))
         if count > 0:
             suggestions.append({
                 "field": "min_size",
@@ -413,7 +415,7 @@ def suggest_relaxation(preference: HousingPreference, all_listings: List[Listing
         new_deposit = (preference.get("deposit", 0) or 0) + deposit_shortfall
         relaxed = dict(preference)
         relaxed["deposit"] = new_deposit
-        count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed))
+        count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed) and is_semantic_match(l, relaxed))
         if count > 0:
             suggestions.append({
                 "field": "deposit",
@@ -428,13 +430,27 @@ def suggest_relaxation(preference: HousingPreference, all_listings: List[Listing
         new_rent = (preference.get("monthly_rent", 0) or 0) + rent_shortfall
         relaxed = dict(preference)
         relaxed["monthly_rent"] = new_rent
-        count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed))
+        count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed) and is_semantic_match(l, relaxed))
         if count > 0:
             suggestions.append({
                 "field": "monthly_rent",
                 "label": f"월세를 {rent_shortfall:,}만원만 늘리면",
                 "count": count,
                 "patch": {"monthly_rent": new_rent},
+            })
+
+    # 6) 자유 텍스트(비정형) 조건 제거 - 정형 조건은 다 맞는데 자유 텍스트 취향 때문에
+    # 안 나오는 경우, 위 1~5번은 전부 Hard Filter만 건드려서 이 경우를 못 잡는다.
+    if (preference.get("unstructured_conditions") or "").strip():
+        relaxed = dict(preference)
+        relaxed["unstructured_conditions"] = ""
+        count = sum(1 for l in all_listings if passes_hard_filter(l, relaxed))
+        if count > 0:
+            suggestions.append({
+                "field": "unstructured_conditions",
+                "label": "자유롭게 적으신 취향 조건을 빼면",
+                "count": count,
+                "patch": {"unstructured_conditions": ""},
             })
 
     suggestions.sort(key=lambda s: -s["count"])
