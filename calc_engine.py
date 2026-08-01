@@ -17,7 +17,7 @@ from models import (
     BOJEUNGBU_HOUSE_DEPOSIT_MAX, BOJEUNGBU_HOUSE_RENT_MAX,
     KB_WOLSE_LIMIT, KB_WOLSE_BASE_RATE, KB_WOLSE_INTEREST_SUPPORT, KB_WOLSE_RATE_BY_CREDIT,
     MAX_UPSELL_DEPOSIT_RATIO, MAX_UPSELL_RENT_RATIO,
-    DSR_WARNING_RATIO, SEMANTIC_MATCH_THRESHOLD, YOUTH_AGE_MIN, YOUTH_AGE_MAX,
+    DSR_WARNING_RATIO, SEMANTIC_MATCH_THRESHOLD, CLAUSE_MATCH_THRESHOLD, YOUTH_AGE_MIN, YOUTH_AGE_MAX,
     EMBEDDING_MODEL_NAME, INVESTMENT_RETURN_RATE_BY_PRODUCT,
 )
 from regions import SEOUL_DISTRICTS, SEOUL_DISTRICT_ADJACENCY
@@ -140,36 +140,113 @@ def _split_conditions(text: str) -> Tuple[List[str], List[str]]:
     return positive_clauses, excluded_terms
 
 
+def compute_semantic_match_detail(listing: Listing, preference: HousingPreference) -> dict:
+    """
+    compute_semantic_match_score()의 근거(왜 이 점수가 나왔는지)까지 함께 반환하는 버전.
+    UI에서 "매칭 근거"를 보여주기 위해 추가 — 점수 계산 로직 자체는 기존과 동일하다.
+
+    반환: {"score": 0~1, "excluded_by": 하드 제외를 유발한 부정 키워드(없으면 None),
+           "positive_text": 긍정 취향으로 실제 비교에 쓰인 문구(없으면 None)}
+    """
+    text = (preference.get("unstructured_conditions") or "").strip()
+    description = listing.get("description", "")
+
+    if not text:
+        return {"score": 1.0, "excluded_by": None, "positive_text": None}
+
+    positive_clauses, excluded_terms = _split_conditions(text)
+
+    for term in excluded_terms:
+        if term and term in description:
+            return {"score": 0.0, "excluded_by": term, "positive_text": None}
+
+    if not positive_clauses:
+        return {"score": 1.0, "excluded_by": None, "positive_text": None}
+
+    positive_text = " ".join(positive_clauses)
+    vec_a = _embed_text(positive_text)
+    vec_b = _embed_text(description)
+    score = sum(a * b for a, b in zip(vec_a, vec_b))  # 두 벡터 모두 unit-norm -> 내적 = 코사인 유사도
+    return {"score": max(0.0, min(1.0, score)), "excluded_by": None, "positive_text": positive_text}
+
+
 def compute_semantic_match_score(listing: Listing, preference: HousingPreference) -> float:
     """
     listing.description과 preference.unstructured_conditions의 임베딩 코사인 유사도(0~1).
     - unstructured_conditions가 비어 있으면 조건 없음으로 간주해 항상 1.0.
     - "OO 제외"류 표현에서 OO가 description에 실제로 포함되면 유사도와 무관하게 0.0 (하드 제외).
     """
-    text = (preference.get("unstructured_conditions") or "").strip()
-    description = listing.get("description", "")
-
-    if not text:
-        return 1.0
-
-    positive_clauses, excluded_terms = _split_conditions(text)
-
-    for term in excluded_terms:
-        if term and term in description:
-            return 0.0
-
-    if not positive_clauses:
-        return 1.0  # 제외 조건만 있고 통과했다면 긍정 취향은 없는 것으로 간주
-
-    positive_text = " ".join(positive_clauses)
-    vec_a = _embed_text(positive_text)
-    vec_b = _embed_text(description)
-    score = sum(a * b for a, b in zip(vec_a, vec_b))  # 두 벡터 모두 unit-norm -> 내적 = 코사인 유사도
-    return max(0.0, min(1.0, score))
+    return compute_semantic_match_detail(listing, preference)["score"]
 
 
 def is_semantic_match(listing: Listing, preference: HousingPreference) -> bool:
     return compute_semantic_match_score(listing, preference) >= SEMANTIC_MATCH_THRESHOLD
+
+
+def compute_matched_listings_with_scores(
+    candidates: List[Listing], preference: HousingPreference
+) -> Tuple[List[Listing], dict]:
+    """
+    filter_text_cond_node 전용 헬퍼. Hard Filter를 통과한 candidates를 시맨틱 매칭까지 적용해서:
+    - 매칭된 매물 리스트 (기존 is_semantic_match와 동일한 매물 원본, 필드 추가 없음)
+    - 부정 조건(예: "반지하 제외")으로 하드 제외된 매물의 집계 {제외 키워드: 건수}
+    를 함께 반환한다. 판정 로직/임계값은 기존 is_semantic_match()와 완전히 동일하다.
+    """
+    matched: List[Listing] = []
+    excluded_counts: dict = {}
+    for listing in candidates:
+        detail = compute_semantic_match_detail(listing, preference)
+        if detail["excluded_by"]:
+            excluded_counts[detail["excluded_by"]] = excluded_counts.get(detail["excluded_by"], 0) + 1
+            continue
+        if detail["score"] >= SEMANTIC_MATCH_THRESHOLD:
+            matched.append(listing)
+    return matched, excluded_counts
+
+
+def compute_condition_match_breakdown(listing: Listing, preference: HousingPreference) -> dict:
+    """
+    자유 텍스트 조건을 절(clause) 단위로 쪼개서, 이 매물이 어떤 절과 맞는지 개별 판정한다.
+    UI에서 "어떤 조건이 매칭됐는지"를 칩(chip)으로 보여주기 위한 표시용 분석이며,
+    매칭 여부 자체를 결정하는 기준(compute_semantic_match_score/is_semantic_match)은 건드리지 않는다
+    (그쪽은 절을 합친 전체 문구로 판정하고, 여기는 절 하나하나를 따로 비교해서 "근거"만 보여준다).
+
+    반환: {
+        "matched_clauses": [절 문구, ...],        # 개별 유사도가 임계값 이상인 긍정 조건
+        "unmatched_clauses": [절 문구, ...],       # 언급은 했지만 이 매물 설명과 유사도가 낮았던 긍정 조건
+        "respected_exclusions": [제외 키워드, ...], # "OO 제외"인데 이 매물엔 OO가 없어서 통과된 것
+    }
+    """
+    text = (preference.get("unstructured_conditions") or "").strip()
+    description = listing.get("description", "")
+    if not text:
+        return {"matched_clauses": [], "unmatched_clauses": [], "respected_exclusions": []}
+
+    positive_clauses, excluded_terms = _split_conditions(text)
+    respected_exclusions = [term for term in excluded_terms if term and term not in description]
+
+    matched_clauses: List[str] = []
+    unmatched_clauses: List[str] = []
+    if description:
+        vec_desc = _embed_text(description)
+        for clause in positive_clauses:
+            # 문구가 매물 설명에 문자 그대로 있으면 임베딩 계산 없이 바로 매칭 처리.
+            # 짧은 절끼리는 코사인 유사도가 문장 대 문장 비교보다 낮게 나오는 경향이 있어
+            # (예: '원룸' vs '대학가 원룸, 소음 있음' -> 0.65), 완전 일치까지 임베딩에만 맡기면
+            # 오히려 "그대로 들어있는데 매칭 실패"로 보일 수 있다. CLAUSE_MATCH_THRESHOLD는 이걸
+            # 보완하기 위한, SEMANTIC_MATCH_THRESHOLD보다 완화된 절 단위 전용 임계값이다.
+            if clause and clause in description:
+                matched_clauses.append(clause)
+                continue
+            vec_clause = _embed_text(clause)
+            score = sum(a * b for a, b in zip(vec_clause, vec_desc))
+            (matched_clauses if score >= CLAUSE_MATCH_THRESHOLD else unmatched_clauses).append(clause)
+
+    return {
+        "matched_clauses": matched_clauses,
+        "unmatched_clauses": unmatched_clauses,
+        "respected_exclusions": respected_exclusions,
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -12,9 +12,25 @@ from graph import compiled_graph
 from data import build_all_listings
 from regions import SEOUL_DISTRICTS
 from real_data import load_persona_finance_infos
-from calc_engine import calculate_kb_loan_advantage, decide_wolse_loan_priority, compare_loan_vs_opportunity_cost
+from calc_engine import (
+    calculate_kb_loan_advantage,
+    decide_wolse_loan_priority,
+    compare_loan_vs_opportunity_cost,
+    compute_condition_match_breakdown,
+)
 
 st.set_page_config(page_title="청년 주거 금융 도우미", page_icon="🏠", layout="centered")
+
+# 평/㎡ 변환 - 계산/State는 항상 ㎡로 유지하고, 화면 표시(입력 라벨/렌더링)만 평으로 보여준다.
+M2_PER_PYEONG = 3.3058
+
+
+def m2_to_pyeong(m2: float) -> float:
+    return round((m2 or 0) / M2_PER_PYEONG, 1)
+
+
+def pyeong_to_m2(pyeong: float) -> float:
+    return round((pyeong or 0) * M2_PER_PYEONG, 1)
 
 
 def inject_kb_theme():
@@ -29,9 +45,15 @@ def inject_kb_theme():
             --kb-accent-ink: #26282C;
             --kb-bg: #F4F5F7;
             --kb-surface: #FFFFFF;
+            --kb-surface-muted: #F8F8FA;
             --kb-text: #26282C;
             --kb-text-secondary: #767B83;
+            --kb-border: rgba(38, 40, 44, 0.10);
             --kb-shadow: 0 10px 28px rgba(38, 40, 44, 0.08);
+            --kb-shadow-sm: 0 4px 12px rgba(38, 40, 44, 0.06);
+            --kb-radius-lg: 20px;
+            --kb-radius-md: 14px;
+            --kb-radius-sm: 10px;
         }
 
         .stApp {
@@ -46,41 +68,67 @@ def inject_kb_theme():
             padding-bottom: 3rem;
         }
 
-        h1, h2, h3 {
+        /* 타이포그래피 위계 */
+        h1 {
             color: var(--kb-text) !important;
             font-weight: 800 !important;
+            font-size: 1.5rem !important;
+            letter-spacing: -0.02em;
+        }
+        h2, h3 {
+            color: var(--kb-text) !important;
+            font-weight: 700 !important;
             letter-spacing: -0.01em;
         }
-
+        p, li, label, .stMarkdown, [data-testid="stMarkdownContainer"] p {
+            color: var(--kb-text);
+            line-height: 1.55;
+        }
         [data-testid="stCaptionContainer"], .stCaption {
             color: var(--kb-text-secondary) !important;
+            font-size: 0.84rem !important;
+        }
+
+        /* 구분선: 두꺼운 기본 hr 대신 얇고 은은하게 */
+        [data-testid="stDivider"], hr {
+            border-color: var(--kb-border) !important;
+            margin: 1.1rem 0 !important;
         }
 
         /* st.container(border=True) -> 카드 (매물 카드 등) */
         div[data-testid="stVerticalBlockBorderWrapper"] {
             background: var(--kb-surface);
-            border-radius: 20px !important;
-            border: none !important;
+            border-radius: var(--kb-radius-lg) !important;
+            border: 1px solid var(--kb-border) !important;
             box-shadow: var(--kb-shadow);
+            margin-bottom: 0.85rem;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"] > div {
+            padding: 0.35rem 0.15rem;
         }
 
         /* st.metric -> 카드 */
         div[data-testid="stMetric"] {
             background: var(--kb-surface);
-            border-radius: 16px;
+            border: 1px solid var(--kb-border);
+            border-radius: var(--kb-radius-md);
             padding: 14px 16px;
-            box-shadow: var(--kb-shadow);
+            box-shadow: var(--kb-shadow-sm);
         }
         div[data-testid="stMetricValue"] { color: var(--kb-text) !important; font-weight: 800 !important; }
-        div[data-testid="stMetricLabel"] { color: var(--kb-text-secondary) !important; }
+        div[data-testid="stMetricLabel"] { color: var(--kb-text-secondary) !important; font-weight: 600 !important; }
 
         /* 버튼: 기본은 카드형, primary는 KB 옐로우 */
         .stButton > button, .stFormSubmitButton > button {
-            border-radius: 14px !important;
+            border-radius: var(--kb-radius-md) !important;
             font-weight: 700 !important;
-            border: 1px solid rgba(38, 40, 44, 0.12) !important;
+            border: 1px solid var(--kb-border) !important;
             background: var(--kb-surface) !important;
             color: var(--kb-text) !important;
+            transition: box-shadow 0.15s ease, transform 0.05s ease;
+        }
+        .stButton > button:hover, .stFormSubmitButton > button:hover {
+            box-shadow: var(--kb-shadow-sm);
         }
         .stButton > button[kind="primary"],
         .stButton > button[data-testid="stBaseButton-primary"],
@@ -94,29 +142,90 @@ def inject_kb_theme():
 
         /* 알림 박스 (info/warning/error) */
         div[data-testid="stAlert"] {
-            border-radius: 16px !important;
+            border-radius: var(--kb-radius-md) !important;
             border: none !important;
-            box-shadow: var(--kb-shadow);
+            box-shadow: var(--kb-shadow-sm);
         }
 
-        /* 입력창 라운드 처리 */
-        div[data-baseweb="input"], div[data-baseweb="select"],
-        div[data-baseweb="textarea"], textarea {
-            border-radius: 12px !important;
+        /* 입력창: 브라우저 기본 룩 지우고 카드형으로 통일 */
+        div[data-baseweb="input"], div[data-baseweb="select"] > div,
+        div[data-baseweb="textarea"], div[data-baseweb="base-input"] {
+            border-radius: var(--kb-radius-sm) !important;
+            border: 1px solid var(--kb-border) !important;
+            background: var(--kb-surface-muted) !important;
+            box-shadow: none !important;
+        }
+        div[data-baseweb="input"]:focus-within, div[data-baseweb="select"] > div:focus-within,
+        div[data-baseweb="textarea"]:focus-within {
+            border-color: var(--kb-accent) !important;
+        }
+        input, textarea, select { color: var(--kb-text) !important; }
+
+        /* number_input 증감 버튼도 카드 톤으로 */
+        div[data-testid="stNumberInputStepDown"] button, div[data-testid="stNumberInputStepUp"] button {
+            background: var(--kb-surface-muted) !important;
+            border-color: var(--kb-border) !important;
+        }
+
+        /* radio: 가로 배치를 알약(pill) 그룹처럼 */
+        div[role="radiogroup"] {
+            gap: 0.4rem;
+        }
+        div[role="radiogroup"] label {
+            background: var(--kb-surface);
+            border: 1px solid var(--kb-border);
+            border-radius: 999px;
+            padding: 0.3rem 0.9rem;
+        }
+        div[role="radiogroup"] label:has(input:checked) {
+            border-color: var(--kb-accent);
+            background: rgba(255, 188, 0, 0.12);
+        }
+
+        /* multiselect 태그도 KB 톤 */
+        span[data-baseweb="tag"] {
+            background: var(--kb-accent) !important;
+            color: var(--kb-accent-ink) !important;
         }
 
         /* 사이드바 */
         section[data-testid="stSidebar"] {
             background: var(--kb-surface);
-            border-right: 1px solid rgba(38, 40, 44, 0.06);
+            border-right: 1px solid var(--kb-border);
         }
 
         /* expander -> 카드 */
         div[data-testid="stExpander"] {
-            border-radius: 18px !important;
-            border: none !important;
-            box-shadow: var(--kb-shadow);
+            border-radius: var(--kb-radius-lg) !important;
+            border: 1px solid var(--kb-border) !important;
+            box-shadow: var(--kb-shadow-sm);
             background: var(--kb-surface);
+        }
+
+        /* KB 색 배지/칩 - 매칭 근거 표시 등에서 재사용 */
+        .kb-chip {
+            display: inline-block;
+            padding: 0.15rem 0.6rem;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 700;
+            margin: 0.1rem 0.3rem 0.1rem 0;
+        }
+        .kb-chip-matched {
+            background: rgba(255, 188, 0, 0.18);
+            color: #8A6100;
+            border: 1px solid rgba(255, 188, 0, 0.55);
+        }
+        .kb-chip-unmatched {
+            background: var(--kb-surface-muted);
+            color: var(--kb-text-secondary);
+            border: 1px solid var(--kb-border);
+        }
+        .kb-chip-excluded {
+            background: rgba(38, 40, 44, 0.06);
+            color: var(--kb-text-secondary);
+            border: 1px solid var(--kb-border);
+            text-decoration: line-through;
         }
         </style>
         """,
@@ -305,16 +414,21 @@ def render_budget_step(interrupt_val: dict):
     st.caption("※ 국토교통부 주거실태조사 기준 청년가구 평균 RIR은 18.9~22.2% 수준입니다. 본 추천치(30%)는 상한선 기준입니다.")
 
     st.divider()
+    # lease_type은 폼 밖에 둬야 선택하는 즉시 반영된다 (st.form 안에서는 제출 전까지 다른 위젯의
+    # 변경이 화면에 반영되지 않아, 안에 두면 "월세 필드 조건부 표시"가 한 박자 늦게 따라온다).
+    lease_type = st.radio("임차 유형", ["전세", "월세"], horizontal=True, key="budget_lease_type")
     with st.form("budget_form"):
-        lease_type = st.radio("임차 유형", ["전세", "월세"], horizontal=True)
         deposit = st.number_input(
             "희망 보증금 (만원)", min_value=0,
             value=min(budget["affordable_deposit_max"], 5000), step=100,
         )
-        monthly_rent = st.number_input(
-            "희망 월세 (만원, 월세 선택 시에만 사용)", min_value=0,
-            value=budget["recommended_monthly_rent"], step=5,
-        )
+        if lease_type == "월세":
+            monthly_rent = st.number_input(
+                "희망 월세 (만원)", min_value=0,
+                value=budget["recommended_monthly_rent"], step=5,
+            )
+        else:
+            monthly_rent = 0
         submitted = st.form_submit_button("다음 →", type="primary", use_container_width=True)
 
     if submitted:
@@ -342,7 +456,7 @@ def render_preference_step(interrupt_val: dict):
         regions = st.multiselect(
             "희망 지역 (서울 25개 자치구, 미선택 시 전체)", SEOUL_DISTRICTS,
         )
-        min_size = st.number_input("최소 평수 (㎡)", min_value=0.0, value=30.0, step=1.0)
+        min_size_pyeong = st.number_input("최소 평수 (평)", min_value=0.0, value=m2_to_pyeong(30.0), step=0.5)
         max_admin_fee = st.number_input("최대 관리비 (만원)", min_value=0, value=6, step=1)
         unstructured_conditions = st.text_area(
             "추가로 원하는 조건 (자유롭게 입력, 선택)",
@@ -353,7 +467,7 @@ def render_preference_step(interrupt_val: dict):
     if submitted:
         resume_val = {
             "region": regions,
-            "min_size": min_size,
+            "min_size": pyeong_to_m2(min_size_pyeong),
             "max_admin_fee": max_admin_fee,
             "unstructured_conditions": unstructured_conditions,
         }
@@ -366,14 +480,68 @@ def render_preference_step(interrupt_val: dict):
 # STEP 4: 최종 리포트
 # ---------------------------------------------------------------------------
 
-def render_listing_card(listing: dict, select_key: str | None = None) -> bool:
-    """매물 카드를 렌더링한다. select_key가 주어지면 카드 안에 '상세 리포트' 버튼도 넣고 클릭 여부를 반환한다."""
+def _condition_chips_html(preference: dict, listing: dict) -> str:
+    """자유 텍스트 조건에 대해, 이 매물이 어떤 걸 만족했는지 KB색 칩으로 표시할 HTML을 만든다.
+    숫자 유사도 점수 대신 "무엇이 매칭됐는지"를 직접 보여주는 게 더 직관적이라는 판단으로,
+    수치 배지가 아니라 칩(chip) 나열 방식을 쓴다."""
+    if not (preference.get("unstructured_conditions") or "").strip():
+        return ""
+    breakdown = compute_condition_match_breakdown(listing, preference)
+    chips = []
+    for clause in breakdown["matched_clauses"]:
+        chips.append(f'<span class="kb-chip kb-chip-matched">✓ {clause}</span>')
+    for term in breakdown["respected_exclusions"]:
+        chips.append(f'<span class="kb-chip kb-chip-matched">✓ {term} 없음</span>')
+    for clause in breakdown["unmatched_clauses"]:
+        chips.append(f'<span class="kb-chip kb-chip-unmatched">{clause} 미확인</span>')
+    return "".join(chips)
+
+
+def _inline_financing_html(sim: dict) -> str:
+    """업셀 매물 카드 안에 바로 보여줄 압축된 자금 플래닝 요약 칩."""
+    chips = []
+    if "product" in sim:  # 월세대출 계열 (decide_wolse_loan_priority 결과)
+        if sim.get("decision") == "unavailable":
+            return f'<span class="kb-chip kb-chip-unmatched">⚠️ 대출 매칭 불가: {sim.get("reason")}</span>'
+        product = sim["product"]
+        if sim["decision"] == "bojeungbu":
+            chips.append(f'<span class="kb-chip kb-chip-matched">💰 보증부월세대출 · 월이자 {product["total_monthly_interest_10k"]}만원</span>')
+            chips.append(f'<span class="kb-chip kb-chip-matched">현금흐름 +{product["net_monthly_cashflow_improvement"]:,}만원/월</span>')
+        else:
+            chips.append(f'<span class="kb-chip kb-chip-matched">💰 {product["product_name"]} · 금리 {product["effective_rate"]}%</span>')
+            chips.append(f'<span class="kb-chip kb-chip-matched">한도 {product["limit"]:,}만원</span>')
+    else:  # 전세자금대출 (calculate_kb_loan_advantage 결과)
+        chips.append(f'<span class="kb-chip kb-chip-matched">💰 {sim["selected_product"]} · 금리 {sim["effective_rate"]}%</span>')
+        chips.append(f'<span class="kb-chip kb-chip-matched">월이자 {sim["monthly_interest_10k"]}만원</span>')
+        if sim.get("dsr_warning"):
+            chips.append('<span class="kb-chip kb-chip-excluded">⚠️ DSR 40% 초과</span>')
+    return "".join(chips)
+
+
+def render_listing_card(
+    listing: dict,
+    select_key: str | None = None,
+    preference: dict | None = None,
+    inline_sim: dict | None = None,
+) -> bool:
+    """매물 카드를 렌더링한다.
+    - preference가 주어지면 자유 텍스트 조건 매칭 근거를 칩으로 보여준다 ("왜 추천됐는지").
+    - inline_sim이 주어지면(업셀 매물) 대출 자금 플래닝 요약을 카드 안에 바로 보여준다.
+    - select_key가 주어지면 카드 안에 '상세 리포트' 버튼도 넣고 클릭 여부를 반환한다.
+    """
     clicked = False
     with st.container(border=True):
         st.markdown(f"**{listing['id']} · {listing['region']}** &nbsp; `{listing['lease_type']}`")
         rent_str = f" · 월세 {listing['monthly_rent']}만원" if listing["monthly_rent"] else ""
-        st.write(f"보증금 {listing['deposit']:,}만원{rent_str} · {listing['size_m2']}㎡ · 관리비 {listing['admin_fee']}만원 · {listing['built_year']}년 준공")
+        st.write(f"보증금 {listing['deposit']:,}만원{rent_str} · {m2_to_pyeong(listing['size_m2'])}평({listing['size_m2']}㎡) · 관리비 {listing['admin_fee']}만원 · {listing['built_year']}년 준공")
         st.caption(listing.get("description", ""))
+
+        chip_html = _condition_chips_html(preference, listing) if preference else ""
+        if inline_sim:
+            chip_html += _inline_financing_html(inline_sim)
+        if chip_html:
+            st.markdown(chip_html, unsafe_allow_html=True)
+
         if select_key:
             clicked = st.button("📋 이 매물 상세 리포트", key=select_key, use_container_width=True)
     return clicked
@@ -406,14 +574,6 @@ def render_loan_sim_details(sim: dict):
             st.write(f"- DSR(월이자/월소득): {sim['dsr_ratio'] * 100:.1f}%")
         if sim.get("dsr_warning"):
             st.error("⚠️ DSR 경고: 월 이자 부담이 소득의 40%를 초과합니다. 대출 실행 전 상환 계획을 재검토하세요.")
-
-
-def render_loan_product_block(sim: dict, header: str):
-    st.subheader(header)
-    listing = sim.get("listing")
-    if listing:
-        render_listing_card(listing)
-    render_loan_sim_details(sim)
 
 
 def compute_opportunity_cost_for_sim(sim: dict, finance_info: dict):
@@ -491,8 +651,11 @@ def render_listing_detail_page(report: dict, finance_info: dict):
     with st.container(border=True):
         st.subheader(f"{listing['region']} · {listing['lease_type']}")
         rent_str = f" · 월세 {listing['monthly_rent']}만원" if listing["monthly_rent"] else ""
-        st.write(f"보증금 {listing['deposit']:,}만원{rent_str} · {listing['size_m2']}㎡ · 관리비 {listing['admin_fee']}만원 · {listing['built_year']}년 준공")
+        st.write(f"보증금 {listing['deposit']:,}만원{rent_str} · {m2_to_pyeong(listing['size_m2'])}평({listing['size_m2']}㎡) · 관리비 {listing['admin_fee']}만원 · {listing['built_year']}년 준공")
         st.caption(listing.get("description", ""))
+        chip_html = _condition_chips_html(final_preference, listing)
+        if chip_html:
+            st.markdown(chip_html, unsafe_allow_html=True)
 
     st.divider()
     if sim:
@@ -510,12 +673,14 @@ def render_listing_detail_page(report: dict, finance_info: dict):
 
 def render_adjust_form(final_preference: dict):
     """매칭/no_match 여부와 무관하게, 리포트에서 조건만 바꿔 바로 재검색할 수 있는 폼."""
+    is_wolse = final_preference.get("lease_type") == "월세"
     with st.expander("🔧 직접 조정해서 다시 검색"):
         with st.form("adjust_form"):
             current_regions = [r for r in (final_preference.get("region") or []) if r in SEOUL_DISTRICTS]
             adj_region = st.multiselect("희망 지역", SEOUL_DISTRICTS, default=current_regions)
-            adj_min_size = st.number_input(
-                "최소 평수 (㎡)", min_value=0.0, value=float(final_preference.get("min_size", 0) or 0), step=1.0,
+            adj_min_size_pyeong = st.number_input(
+                "최소 평수 (평)", min_value=0.0,
+                value=m2_to_pyeong(final_preference.get("min_size", 0)), step=0.5,
             )
             adj_max_admin_fee = st.number_input(
                 "최대 관리비 (만원)", min_value=0, value=int(final_preference.get("max_admin_fee", 0) or 0), step=1,
@@ -523,10 +688,13 @@ def render_adjust_form(final_preference: dict):
             adj_deposit = st.number_input(
                 "희망 보증금 (만원)", min_value=0, value=int(final_preference.get("deposit", 0) or 0), step=100,
             )
-            adj_monthly_rent = st.number_input(
-                "희망 월세 (만원, 월세일 때만 사용)", min_value=0,
-                value=int(final_preference.get("monthly_rent", 0) or 0), step=5,
-            )
+            if is_wolse:
+                adj_monthly_rent = st.number_input(
+                    "희망 월세 (만원)", min_value=0,
+                    value=int(final_preference.get("monthly_rent", 0) or 0), step=5,
+                )
+            else:
+                adj_monthly_rent = 0
             adj_unstructured = st.text_area(
                 "추가 조건", value=final_preference.get("unstructured_conditions", ""),
             )
@@ -536,7 +704,7 @@ def render_adjust_form(final_preference: dict):
             new_preference = {
                 **final_preference,
                 "region": adj_region,
-                "min_size": adj_min_size,
+                "min_size": pyeong_to_m2(adj_min_size_pyeong),
                 "max_admin_fee": adj_max_admin_fee,
                 "deposit": adj_deposit,
                 "monthly_rent": adj_monthly_rent,
@@ -571,6 +739,11 @@ def render_report(report: dict):
         changes_text = ", ".join(f"{c['label']} {c['before']:,}→{c['after']:,}" for c in auto_relaxed)
         st.info(f"🔄 매물이 없어 다음 조건이 자동으로 완화되었습니다: {changes_text}")
 
+    semantic_excluded = report.get("semantic_excluded_counts") or {}
+    if semantic_excluded:
+        parts = ", ".join(f"'{term}' {count}건" for term, count in semantic_excluded.items())
+        st.info(f"🚫 다음 제외 조건 때문에 안 보이게 된 매물이 있어요: {parts}")
+
     if report["status"] == "no_match":
         st.warning(report["message"])
         final_preference = report["final_preference"]
@@ -596,15 +769,18 @@ def render_report(report: dict):
         st.json(final_preference)
         st.caption(f"재검색 횟수: {report.get('retry_count', 0)}회 (최대 1회 허용)")
     else:
+        final_preference = report.get("final_preference", {})
         matched = report.get("matched_listings", [])
         kb_sim = report.get("kb_loan_simulation")
         wolse_upsell_sim = report.get("wolse_upsell_simulation")
 
         st.subheader(f"🏘️ 조건에 맞는 매물 ({len(matched)}건)")
         if matched:
-            st.caption("매물을 눌러보면 그 매물만 따로 상세 리포트 페이지로 볼 수 있어요.")
+            st.caption("매물을 눌러보면 그 매물만 따로 상세 리포트 페이지로 볼 수 있어요. 노란 칩은 만족한 조건, 회색 칩은 아직 확인 안 된 조건이에요.")
             for listing in matched:
-                if render_listing_card(listing, select_key=f"select_matched_{listing['id']}"):
+                if render_listing_card(
+                    listing, select_key=f"select_matched_{listing['id']}", preference=final_preference,
+                ):
                     st.session_state.detail_target = {"kind": "matched", "id": listing["id"]}
                     st.session_state.view = "detail"
                     st.rerun()
@@ -614,14 +790,20 @@ def render_report(report: dict):
         if kb_sim or wolse_upsell_sim:
             st.divider()
             st.subheader("💰 대출로 예산을 넘겨서 볼 수 있는 매물")
-            st.caption("보증금/월세가 희망 조건을 넘지만, 대출을 받으면 계약 가능한 매물이에요. 눌러보면 상세 리포트를 볼 수 있어요.")
+            st.caption("보증금/월세가 희망 조건을 넘지만, 대출을 받으면 계약 가능한 매물이에요. 자금 정보는 카드에 바로 떠요.")
             if kb_sim and kb_sim.get("listing"):
-                if render_listing_card(kb_sim["listing"], select_key="select_kb_upsell"):
+                if render_listing_card(
+                    kb_sim["listing"], select_key="select_kb_upsell",
+                    preference=final_preference, inline_sim=kb_sim,
+                ):
                     st.session_state.detail_target = {"kind": "kb_upsell"}
                     st.session_state.view = "detail"
                     st.rerun()
             if wolse_upsell_sim and wolse_upsell_sim.get("listing"):
-                if render_listing_card(wolse_upsell_sim["listing"], select_key="select_wolse_upsell"):
+                if render_listing_card(
+                    wolse_upsell_sim["listing"], select_key="select_wolse_upsell",
+                    preference=final_preference, inline_sim=wolse_upsell_sim,
+                ):
                     st.session_state.detail_target = {"kind": "wolse_upsell"}
                     st.session_state.view = "detail"
                     st.rerun()

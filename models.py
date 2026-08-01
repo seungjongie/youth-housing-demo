@@ -60,6 +60,7 @@ class ChatAgentState(TypedDict, total=False):
     all_listings: List[Listing]
     candidate_listings: List[Listing]
     matched_listings: List[Listing]
+    semantic_excluded_counts: dict  # {제외 키워드: 건수} - "OO 제외" 조건으로 하드 제외된 매물 집계
     kb_loan_simulation: Optional[dict]
     wolse_loan_simulation: Optional[dict]
     wolse_upsell_simulation: Optional[dict]
@@ -115,6 +116,12 @@ DSR_WARNING_RATIO = 0.40
 
 # 시맨틱 매칭 threshold (문서 2-3)
 SEMANTIC_MATCH_THRESHOLD = 0.75
+
+# 절(clause) 단위 매칭 근거 표시용 임계값 (문서 2-3). 짧은 구(2~4단어) 임베딩끼리는 문장 대 문장
+# 비교보다 코사인 유사도가 전반적으로 낮게 나와서(실측: 정확히 일치하는 표현도 0.5~0.72 수준),
+# SEMANTIC_MATCH_THRESHOLD를 그대로 쓰면 "원룸" 조건이 "원룸"이 포함된 매물에서도 매칭 실패로 뜬다.
+# 그래서 (a) 표현이 문자 그대로 포함되면 무조건 매칭, (b) 아니면 이 완화된 임계값으로 판정한다.
+CLAUSE_MATCH_THRESHOLD = 0.7
 
 # 시맨틱 매칭 임베딩 모델 (로컬 실행, 한국어 특화 sentence-transformers 모델)
 EMBEDDING_MODEL_NAME = "jhgan/ko-sroberta-multitask"

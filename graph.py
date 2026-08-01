@@ -15,7 +15,7 @@ from models import ChatAgentState
 from calc_engine import (
     calculate_affordable_budget,
     passes_hard_filter,
-    is_semantic_match,
+    compute_matched_listings_with_scores,
     find_deposit_upsell_candidate,
     find_wolse_upsell_candidate,
     calculate_kb_loan_advantage,
@@ -105,8 +105,8 @@ def search_housing_node(state: ChatAgentState) -> dict:
 def filter_text_cond_node(state: ChatAgentState) -> dict:
     candidates = state.get("candidate_listings", [])
     preference = state.get("preference", {})
-    matched = [l for l in candidates if is_semantic_match(l, preference)]
-    return {"matched_listings": matched}
+    matched, semantic_excluded_counts = compute_matched_listings_with_scores(candidates, preference)
+    return {"matched_listings": matched, "semantic_excluded_counts": semantic_excluded_counts}
 
 
 def route_after_filter(state: ChatAgentState) -> Literal["case1_kb_match_node", "case2_kb_expand_node"]:
@@ -240,6 +240,9 @@ def generate_report_node(state: ChatAgentState) -> dict:
     # case2_kb_expand_node가 자동으로 조건을 완화한 적이 있다면, 사용자에게 그 사실을 투명하게 공개
     auto_relaxed_fields = _build_auto_relaxation_disclosure(state.get("preference_before_expand"), preference)
 
+    # 자유 텍스트의 "OO 제외" 조건 때문에 하드 제외된 매물 집계 (filter_text_cond_node가 계산해둔 것)
+    semantic_excluded_counts = state.get("semantic_excluded_counts") or {}
+
     no_match = not matched and not kb_loan_simulation and not wolse_upsell_simulation
 
     if no_match:
@@ -252,6 +255,7 @@ def generate_report_node(state: ChatAgentState) -> dict:
             "unavailable_regions": unavailable_regions,
             "relaxation_suggestions": suggest_relaxation(preference, all_listings),
             "auto_relaxed_fields": auto_relaxed_fields,
+            "semantic_excluded_counts": semantic_excluded_counts,
         }
     else:
         # 대출 vs 기존 투자 유지 기회비용 비교 (전세자금대출은 대출원금 기준, 보증부월세대출은 월 적립액 기준)
@@ -272,6 +276,7 @@ def generate_report_node(state: ChatAgentState) -> dict:
             "unavailable_regions": unavailable_regions,
             "opportunity_cost_analysis": opportunity_cost_analysis,
             "auto_relaxed_fields": auto_relaxed_fields,
+            "semantic_excluded_counts": semantic_excluded_counts,
         }
 
     return {"final_report": report}
