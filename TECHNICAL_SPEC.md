@@ -222,7 +222,7 @@ unstructured_conditions = st.text_area(
 | `finance_info` | `FinanceInfo` | 사용자 재무 정보 |
 | `budget_recommendation` | `dict` | ①에서 산출된 예산 추천 결과 |
 | `preference` | `HousingPreference` | 희망 조건 (임차유형/지역/예산/평수/관리비/자유조건) |
-| `all_listings` | `List[Listing]` | 전체 매물 DB (현재는 더미 30건) |
+| `all_listings` | `List[Listing]` | 전체 매물 DB (더미 30건 + 종로구 실거래가 60건 = 90건, 7.1절) |
 | `candidate_listings` | `List[Listing]` | Hard Filter 통과 매물 |
 | `matched_listings` | `List[Listing]` | Semantic 매칭까지 통과한 최종 매물 |
 | `kb_loan_simulation` | `Optional[dict]` | 전세자금대출 업셀 시뮬레이션 |
@@ -259,7 +259,9 @@ unstructured_conditions = st.text_area(
 
 ### 4.4 `Listing`
 `id, region, deposit, monthly_rent, size_m2, admin_fee, lease_type, description, built_year, floor` — 현재는
-`data.py`의 더미 매물 30건(서울 성북구/관악구/마포구)을 사용한다. 실 서비스 전환 시 LH/SH/data.go.kr 매물 API로 교체 예정.
+`data.py`의 더미 매물 30건(서울 성북구/관악구/마포구) + `real_data.py`의 종로구 실거래가 60건, 총 90건을
+`build_all_listings()`로 합쳐서 사용한다 (7.1절). 실 서비스 전환 시 KB 부동산 제휴 API로 데이터 소스만
+교체할 계획이다 (7.1a절).
 
 ---
 
