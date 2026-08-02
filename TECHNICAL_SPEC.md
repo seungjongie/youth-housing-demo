@@ -179,7 +179,7 @@ unstructured_conditions = st.text_area(
 | API 키 필요 여부 | 불필요 |
 | 최초 실행 시 | Hugging Face Hub에서 모델 가중치(약 400MB~1GB) 자동 다운로드 후 로컬 캐시 |
 | 부정 표현 처리 | 임베딩이 아닌 별도 정규식 규칙(`_NEGATION_TRIGGERS`)으로 처리 (6.3절 사유 설명) |
-| 성능 최적화 | `@lru_cache`로 동일 문장 재임베딩 방지 (매물 30건 반복 비교 시 중복 연산 제거) |
+| 성능 최적화 | `@lru_cache`로 동일 문장 재임베딩 방지 (매물 90건 반복 비교 시 중복 연산 제거) |
 
 **검토했지만 채택하지 않은 대안**
 - **Voyage AI API** (Anthropic이 공식 추천하는 임베딩 전문 업체): API 키·네트워크·과금이 필요해 로컬 실행이
